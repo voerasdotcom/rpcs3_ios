@@ -1,0 +1,95 @@
+name: Build IPA
+
+on:
+  push:
+    paths-ignore: ['**.md', '.github/ISSUE_TEMPLATE/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # package-ipa.sh numbers builds by commit count
+
+      - name: Fetch RPCS3 and its submodules
+        run: |
+          git submodule update --init --depth 1 rpcs3
+          git -C rpcs3 submodule update --init --recursive --depth 1 --jobs 8
+
+      # Before the long dependency build, so a patch that no longer fits fails in minutes
+      - name: Apply patches
+        run: scripts/apply-patches.sh
+
+      - name: Install Vulkan headers
+        run: brew install vulkan-headers
+
+      - name: Compute dependency key
+        id: deps
+        run: |
+          key=$( { xcodebuild -version
+                   git -C rpcs3 ls-tree HEAD 3rdparty/llvm/llvm 3rdparty/libsdl-org/SDL 3rdparty/MoltenVK
+                   cat scripts/build-{llvm,sdl,ffmpeg}-ios.sh .github/workflows/build.yml
+                 } | shasum -a 256 | cut -d' ' -f1 )
+          echo "key=ios-deps-$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore dependencies
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          key: ${{ steps.deps.outputs.key }}
+          path: &deps-path |
+            build/llvm-ios/include
+            build/llvm-ios/lib
+            build/sdl-ios-install
+            build/ffmpeg-ios-install
+            third_party/MoltenVK/Package/Release
+
+      - name: Build LLVM, SDL and FFmpeg
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-llvm-ios.sh
+          find build/llvm-ios -name '*.o' -delete
+          rm -rf build/llvm-host-tools
+          scripts/build-sdl-ios.sh
+          scripts/build-ffmpeg-ios.sh
+
+      - name: Build MoltenVK
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          commit=$(awk '$1 == "GIT_TAG" { print $2 }' rpcs3/3rdparty/MoltenVK/CMakeLists.txt)
+          git clone --filter=blob:none https://github.com/KhronosGroup/MoltenVK.git third_party/MoltenVK
+          cd third_party/MoltenVK
+          git checkout "$commit"
+          ./fetchDependencies --ios
+          xcodebuild build -quiet -project MoltenVKPackaging.xcodeproj \
+            -scheme "MoltenVK Package (iOS only)" -destination "generic/platform=iOS"
+
+      # Saved now, not at the end of the job, so a failed core build keeps it
+      - name: Save dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.deps.outputs.key }}
+          path: *deps-path
+
+      - name: Build and package the app
+        run: scripts/package-ipa.sh "0.1.${{ github.run_number }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rpcs3-ios-ipa
+          path: build/release/*.ipa
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          path: logs/
